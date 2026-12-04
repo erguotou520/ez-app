@@ -127,13 +127,26 @@ final class ClipboardHistoryStore {
     }
 }
 
+private final class QuickCommandGroupNode {
+    let name: String
+    var items: [QuickCommand] = []
+    var children: [QuickCommandGroupNode] = []
+
+    init(name: String) {
+        self.name = name
+    }
+}
+
 final class StatusMenu {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let statusItem = NSMenuItem(title: "正在启动…", action: nil, keyEquivalent: "")
     private let historyMenu = NSMenu()
+    private let commandMenu = NSMenu()
+    private let commandStore = QuickCommandStore()
     private let historyStore: ClipboardHistoryStore
     private let mqttSettingsWindow: MqttSettingsWindowController
     private let appSettingsWindow: AppSettingsWindowController
+    private let commandManagerWindow: CommandManagerWindowController
     private let launcher: QuickLauncherController
 
     init(
@@ -152,6 +165,7 @@ final class StatusMenu {
             onSave: onSaveMqtt
         )
         appSettingsWindow = AppSettingsWindowController()
+        commandManagerWindow = CommandManagerWindowController(store: commandStore)
         // Keep the original clipboard-shaped menu bar glyph; it stays legible
         // as a monochrome template while the full-color icon is used by the app.
         item.button?.image = NSImage(
@@ -168,16 +182,14 @@ final class StatusMenu {
         )
         launcherItem.target = self
         menu.addItem(launcherItem)
+        let commandItem = NSMenuItem(title: "快捷命令", action: nil, keyEquivalent: "")
+        commandItem.submenu = commandMenu
+        menu.addItem(commandItem)
         menu.addItem(.separator())
         menu.addItem(statusItem)
-        menu.addItem(.separator())
-        let settingsItem = NSMenuItem(
-            title: "偏好设置…",
-            action: #selector(openAppSettings),
-            keyEquivalent: ","
-        )
-        settingsItem.target = self
-        menu.addItem(settingsItem)
+        let historyItem = NSMenuItem(title: "共享历史", action: nil, keyEquivalent: "")
+        historyItem.submenu = historyMenu
+        menu.addItem(historyItem)
         let mqttItem = NSMenuItem(
             title: "远程同步设置…",
             action: #selector(openMqttSettings),
@@ -186,9 +198,13 @@ final class StatusMenu {
         mqttItem.target = self
         menu.addItem(mqttItem)
         menu.addItem(.separator())
-        let historyItem = NSMenuItem(title: "共享历史", action: nil, keyEquivalent: "")
-        historyItem.submenu = historyMenu
-        menu.addItem(historyItem)
+        let settingsItem = NSMenuItem(
+            title: "偏好设置…",
+            action: #selector(openAppSettings),
+            keyEquivalent: ","
+        )
+        settingsItem.target = self
+        menu.addItem(settingsItem)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApplication.shared
@@ -197,7 +213,11 @@ final class StatusMenu {
         historyStore.onChange = { [weak self] _ in
             DispatchQueue.main.async { self?.refreshHistory() }
         }
+        commandStore.onChange = { [weak self] in
+            DispatchQueue.main.async { self?.refreshCommands() }
+        }
         refreshHistory()
+        refreshCommands()
     }
 
     func update(_ text: String) {
@@ -215,6 +235,76 @@ final class StatusMenu {
 
     @objc private func openLauncher() {
         launcher.show()
+    }
+
+    @objc private func openCommandManager() {
+        commandManagerWindow.show()
+    }
+
+    @objc private func runQuickCommand(_ sender: NSMenuItem) {
+        guard let command = sender.representedObject as? QuickCommand else { return }
+        QuickCommandRunner.run(command)
+    }
+
+    private func refreshCommands() {
+        commandMenu.removeAllItems()
+        var ungrouped: [QuickCommand] = []
+        var roots: [QuickCommandGroupNode] = []
+        for command in commandStore.items {
+            let path = command.group
+                .split(separator: "/")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            guard !path.isEmpty else {
+                ungrouped.append(command)
+                continue
+            }
+            var siblings = roots
+            var parent: QuickCommandGroupNode?
+            for (index, name) in path.enumerated() {
+                let node: QuickCommandGroupNode
+                if let existing = siblings.first(where: { $0.name == name }) {
+                    node = existing
+                } else {
+                    node = QuickCommandGroupNode(name: name)
+                    if let parent {
+                        parent.children.append(node)
+                    } else {
+                        roots.append(node)
+                    }
+                }
+                if index == path.count - 1 { node.items.append(command) }
+                parent = node
+                siblings = node.children
+            }
+        }
+        for command in ungrouped { addCommandItem(command, to: commandMenu) }
+        for root in roots { addGroupNode(root, to: commandMenu) }
+        commandMenu.addItem(.separator())
+        let manage = NSMenuItem(
+            title: "命令管理…", action: #selector(openCommandManager), keyEquivalent: ""
+        )
+        manage.target = self
+        commandMenu.addItem(manage)
+    }
+
+    private func addGroupNode(_ node: QuickCommandGroupNode, to menu: NSMenu) {
+        let submenu = NSMenu()
+        for command in node.items { addCommandItem(command, to: submenu) }
+        if !node.items.isEmpty, !node.children.isEmpty { submenu.addItem(.separator()) }
+        for child in node.children { addGroupNode(child, to: submenu) }
+        let menuItem = NSMenuItem(title: node.name, action: nil, keyEquivalent: "")
+        menuItem.submenu = submenu
+        menu.addItem(menuItem)
+    }
+
+    private func addCommandItem(_ command: QuickCommand, to menu: NSMenu) {
+        let menuItem = NSMenuItem(
+            title: command.name, action: #selector(runQuickCommand(_:)), keyEquivalent: ""
+        )
+        menuItem.target = self
+        menuItem.representedObject = command
+        menu.addItem(menuItem)
     }
 
     private func refreshHistory() {
